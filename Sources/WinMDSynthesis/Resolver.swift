@@ -45,9 +45,15 @@ public protocol TypeResolver: Sendable {
 public struct Resolver: TypeResolver {
   /// The pre-resolved `rawValue → Identity` table.
   private let table: Dictionary<Int, Identity>
+  private let local: Set<Int>
 
   public init(_ table: Dictionary<Int, Identity>) {
+    self.init(table, local: [])
+  }
+
+  package init(_ table: Dictionary<Int, Identity>, local: Set<Int>) {
     self.table = table
+    self.local = local
   }
 
   /// Builds the `rawValue → Identity` table from a decoded signature, resolved
@@ -64,14 +70,32 @@ public struct Resolver: TypeResolver {
   /// collection. A reference that does not resolve — a `TypeSpec`, a null index
   /// — is left out, and `Decode` renders an opaque pointer for it.
   package init(of signature: MethodSignature,
-               with storage: borrowing Storage) throws(WinMDError) {
+               with storage: borrowing Storage,
+               trackLocalReferences: Bool = false) throws(WinMDError) {
     var table = Dictionary<Int, Identity>()
     try collect(signature, into: &table, with: storage)
-    self.init(table)
+    var local = Set<Int>()
+    if trackLocalReferences {
+      for key in table.keys {
+        let reference = TypeDefOrRef(rawValue: key)
+        if reference.tag == 0 {
+          local.insert(key)
+        } else if reference.tag == 1,
+                  let tuple = try storage.resolve(reference) {
+          let scope = ResolutionScope(rawValue: tuple[0])
+          if scope.tag == 0 && scope.row != 0 { local.insert(key) }
+        }
+      }
+    }
+    self.init(table, local: local)
   }
 
   public func resolve(_ reference: TypeDefOrRef, kind: NamedKind) -> Identity? {
     table[reference.rawValue]
+  }
+
+  package func localIdentity(_ reference: TypeDefOrRef) -> Identity? {
+    local.contains(reference.rawValue) ? table[reference.rawValue] : nil
   }
 }
 

@@ -89,6 +89,23 @@ public struct Dialect: Sendable {
     return generic.open + names.map(escape).joined(separator: ", ")
         + generic.close
   }
+
+  package var classicCOM: Dialect {
+    let foundation = "Windows.Win32.Foundation"
+    let com = "Windows.Win32.System.Com"
+    let sdk = [
+      Identity(namespace: foundation, name: "BOOL"): "CInt",
+      Identity(namespace: foundation, name: "HRESULT"): "WinSDK.HRESULT",
+      Identity(namespace: foundation, name: "HWND"): "WinSDK.HWND",
+      Identity(namespace: com, name: "STATSTG"): "WinSDK.STATSTG",
+      Identity(namespace: com, name: "STREAM_SEEK"): "WinSDK.STREAM_SEEK",
+    ]
+    return Dialect(primitives: primitives, pointer: pointer, optional: optional,
+                   generic: generic, variable: variable, opaque: opaque,
+                   guid: (iid: "WinSDK.GUID", clsid: "WinSDK.GUID"),
+                   known: known.merging(sdk) { _, spelling in spelling },
+                   escape: escape)
+  }
 }
 
 /// The per-dialect decode functions, emitting a target type spelling as text.
@@ -103,6 +120,63 @@ public struct Dialect: Sendable {
 /// dialect's leaf table. This is the decode-function tier: the type structure
 /// composes the dialect's strings declaratively.
 extension SignatureType {
+  package func classicCOM(parameter: CorParamAttr = [], constant: Bool = false,
+                          with resolver: Resolver, interfaces: Set<Identity>,
+                          dialect: Dialect) -> String {
+    func interface(_ type: SignatureType) -> String? {
+      if case let .modified(inner, _) = type {
+        return interface(inner)
+      }
+      guard case let .named(.class, reference) = type,
+            let identity = resolver.localIdentity(reference),
+            interfaces.contains(identity) else { return nil }
+      return identity == Identity(namespace: "Windows.Win32.System.Com", name: "IUnknown")
+          ? "COM.IUnknown" : dialect.escape(identity.name)
+    }
+
+    let optional = parameter.contains(.pdOptional) ? dialect.optional : ""
+    switch self {
+    case let .pointer(pointee), let .reference(pointee):
+      if let name = interface(pointee) {
+        return wrap("(any \(name))" + dialect.optional, const: constant,
+                    dialect: dialect) + optional
+      }
+      return pointee.spelling(parameter: nil, generics: nil, const: constant,
+                              erase: false, with: resolver, dialect: dialect) + optional
+    case let .modified(inner, modifiers):
+      return inner.classicCOM(parameter: parameter,
+                              constant: constant || modifiers.constant(with: resolver),
+                              with: resolver, interfaces: interfaces, dialect: dialect)
+    default:
+      if let name = interface(self) {
+        return optional.isEmpty ? "any \(name)" : "(any \(name))" + optional
+      }
+      return decode(with: resolver, dialect: dialect)
+    }
+  }
+
+  package func collectClassicInterfaces(with resolver: Resolver,
+                                        known: Set<Identity>,
+                                        into result: inout Set<Identity>) {
+    switch self {
+    case let .named(.class, reference):
+      if let identity = resolver.localIdentity(reference), known.contains(identity) {
+        result.insert(identity)
+      }
+    case let .pointer(inner), let .reference(inner),
+         let .array(inner), let .matrix(inner, _),
+         let .modified(inner, _):
+      inner.collectClassicInterfaces(with: resolver, known: known, into: &result)
+    case let .instance(base, arguments):
+      base.collectClassicInterfaces(with: resolver, known: known, into: &result)
+      for argument in arguments {
+        argument.collectClassicInterfaces(with: resolver, known: known, into: &result)
+      }
+    case .primitive, .named(.value, _), .variable, .function:
+      break
+    }
+  }
+
   /// The type spelling of `self` in `dialect`, resolving named types through
   /// `resolver` and disambiguating a `System.Guid` by the `parameter`-name hint.
   ///
@@ -358,7 +432,7 @@ extension SignatureType {
            const: const, dialect: dialect)
     case let .modified(inner, modifiers):
       inner.spelling(parameter: parameter, generics: generics,
-                     const: modifiers.constant(with: resolver), erase: erase,
+                     const: const || modifiers.constant(with: resolver), erase: erase,
                      with: resolver, dialect: dialect)
     default:
       wrap(leaf(parameter: parameter, generics: generics, erase: erase,

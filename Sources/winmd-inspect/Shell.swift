@@ -182,8 +182,11 @@ internal struct Bind: Metacommand {
 internal struct Render: Metacommand {
   internal static let spelling = ".render"
 
-  /// The interface to render, or `*` for every interface.
-  internal let interface: String
+  /// The interfaces to render (multiple allowed under `--closure`).
+  internal let interfaces: Array<String>
+
+  /// The primary interface to render, or `*` for every interface.
+  internal var interface: String { interfaces.first ?? "" }
 
   /// The template to render it through.
   internal let template: String
@@ -195,28 +198,36 @@ internal struct Render: Metacommand {
 
   internal init(_ arguments: Substring) {
     let fields = arguments.split(whereSeparator: \.isWhitespace)
-    // The `--closure` flag may appear in any position; the two remaining
-    // whitespace fields are still the interface and template, so a missing
-    // operand leaves them empty and `execute` rejects the command.
+    closure = fields.contains { $0 == "--closure" }
     let operands = fields.filter { $0 != "--closure" }
-    if operands.count == 2 {
-      interface = String(operands[0])
+    if closure, operands.count >= 2 {
+      let roots = operands.dropLast().flatMap {
+        $0.split(separator: ",").map(String.init)
+      }
+      if roots.isEmpty {
+        interfaces = []
+        template = ""
+      } else {
+        interfaces = roots
+        template = String(operands.last!)
+      }
+    } else if !closure, operands.count == 2 {
+      interfaces = [String(operands[0])]
       template = String(operands[1])
     } else {
-      interface = ""
+      interfaces = []
       template = ""
     }
-    closure = fields.contains { $0 == "--closure" }
   }
 
   internal func execute(against shell: inout Shell) throws {
-    if interface.isEmpty || template.isEmpty {
+    if interfaces.isEmpty || template.isEmpty {
       throw Shell.MetaError.unknown(Render.spelling)
     }
-    // A concrete interface under `--closure` renders its base closure; `*`
-    // stays the flat enumeration even when the flag is present.
-    if closure && interface != "*" {
-      print(try shell.render(closure: interface, template: template))
+    // Concrete interfaces under `--closure` render their deduplicated closure;
+    // `*` stays the flat enumeration even when the flag is present.
+    if closure && !(interfaces.count == 1 && interfaces[0] == "*") {
+      print(try shell.render(closure: interfaces, template: template))
     } else {
       print(try shell.render(interface, template: template))
     }
@@ -527,6 +538,8 @@ internal struct Shell: ~Escapable {
       throw RenderError.interface(interface)
     }
 
+    let classic = try classicProjection(for: interfaces, template: template,
+                                        routines: routines, batched: batched)
     let mustache = try MustacheTemplate(string: body)
     // For `*` with nothing overridden, decode every interface's first plain
     // base, its methods, and every method's parameters once
@@ -559,13 +572,14 @@ internal struct Shell: ~Escapable {
     }
     var sources = Array<String>()
     sources.reserveCapacity(interfaces.count)
-    for found in interfaces {
+    for found in interfaces where found[0].integer != classic?.root {
       sources.append(try emit(found, through: mustache, routines: routines,
                               in: dialect, language: language, search: search,
+                              classic: classic,
                               inherits: inherits, roster: roster,
                               signatures: signatures, sanitized: sanitized))
     }
-    return sources.joined(separator: "\n")
+    return Self.rendered(sources, classic: classic)
   }
 
   /// Renders the transitive closure of the interface named `root` and its plain
@@ -584,6 +598,12 @@ internal struct Shell: ~Escapable {
   /// runs, so the closure reuses the decode and emit rather than duplicating it.
   internal borrowing func render(closure root: String,
                                  template: String) throws -> String {
+    try render(closure: [root], template: template)
+  }
+
+  internal borrowing func render(closure rootNames: Array<String>,
+                                 template: String) throws -> String {
+    guard !rootNames.isEmpty else { throw RenderError.interface("") }
     // Scope the parsed-query memo to this single render (see the flat render):
     // clear it so each named query re-resolves its resource once, honouring an
     // override edited since the last render, then is reused within this one.
@@ -592,9 +612,15 @@ internal struct Shell: ~Escapable {
     let language = Shell.language(declaredIn: &body, search: search)
     let routines = language.routines.merging(session.functions)
     let dialect = language.dialect
-    let roots = try seeds(root, routines, search: search)
-    guard !roots.isEmpty else { throw RenderError.interface(root) }
+    var roots = Array<Array<Value>>()
+    for root in rootNames {
+      let matched = try seeds(root, routines, search: search)
+      guard !matched.isEmpty else { throw RenderError.interface(root) }
+      roots.append(contentsOf: matched)
+    }
 
+    let classic = try classicProjection(for: roots, template: template,
+                                        routines: routines, batched: false)
     let mustache = try MustacheTemplate(string: body)
     // The interfaces already emitted, keyed on their local `TypeDef` Id, so the
     // mutually referential interface graph terminates and each renders once.
@@ -603,9 +629,78 @@ internal struct Shell: ~Escapable {
     for seed in roots {
       try walk(seed, visited: &visited, into: &sources, through: mustache,
                routines: routines, in: dialect, language: language,
-               search: search)
+               search: search, classic: classic)
     }
-    return sources.joined(separator: "\n")
+    return Self.rendered(sources, classic: classic)
+  }
+
+  private struct ClassicProjection {
+    static let rootIdentity = Identity(namespace: "Windows.Win32.System.Com", name: "IUnknown")
+    static let rootIID = "00000000-0000-0000-C000-000000000046"
+
+    let root: Int?
+    let runtimeRootBases: Set<Int>
+    let interfaces: Set<Identity>
+    let definitionsByIdentity: Dictionary<Identity, Array<Array<Value>>>
+    let constants: Set<Int>?
+  }
+
+  private borrowing func classicProjection(for seeds: Array<Array<Value>>,
+                                           template: String, routines: Routines,
+                                           batched: Bool)
+      throws -> ClassicProjection? {
+    guard template == "com", templates[template] == nil,
+          !Self.shadowed("com", "mustache", kind: "Templates", search: search),
+          !Self.shadowed("swift", "lang", kind: "Languages", search: search),
+          !Self.shadowed("requires", "sql", kind: "Render", search: search),
+          !overridden(search: search),
+          seeds.contains(where: { $0[1].text.hasPrefix("Windows.Win32.") }) else {
+      return nil
+    }
+    let identity = ClassicProjection.rootIdentity
+    let rows = try session.run(statement(named: "com-interfaces"), routines)
+    let root = try rows.first { row in
+      guard row[1].text == identity.namespace, row[2].text == identity.name else {
+        return false
+      }
+      return try guid(of: row[0], routines, search: search)?.uppercased()
+          == ClassicProjection.rootIID
+    }?.first
+    var interfaces = Set<Identity>()
+    var definitionsByIdentity = Dictionary<Identity, Array<Array<Value>>>()
+    for row in rows where row[1].text.hasPrefix("Windows.Win32.") {
+      let item = Identity(namespace: row[1].text, name: row[2].text)
+      if item == identity && row[0] != root { continue }
+      interfaces.insert(item)
+      definitionsByIdentity[item, default: []].append(row)
+    }
+    var bases = Set<Int>()
+    if let root, session.storage.opened("InterfaceImpl") != nil {
+      let rows = try session.run(statement(named: "com-root-bases"), routines)
+      var seen = Set<Int>()
+      for row in rows where seen.insert(row[0].integer).inserted {
+        if row[4] == root || (row[1].text == identity.name
+            && row[2].text == identity.namespace && row[3] != .null) {
+          bases.insert(row[0].integer)
+        }
+      }
+    }
+    let constants: Set<Int>?
+    if batched || Self.shadowed("const-parameters", "sql", kind: "Render", search: search) {
+      let rows = try session.run(statement(named: "const-parameters"), routines)
+      constants = Set(rows.map { $0[0].integer })
+    } else {
+      constants = nil
+    }
+    return ClassicProjection(root: root?.integer, runtimeRootBases: bases,
+                             interfaces: interfaces,
+                             definitionsByIdentity: definitionsByIdentity,
+                             constants: constants)
+  }
+
+  private static func rendered(_ sources: Array<String>, classic: ClassicProjection?) -> String {
+    let source = sources.joined(separator: "\n")
+    return classic == nil ? source : "public import COM\npublic import WinSDK\n\n" + source
   }
 
   /// Whether any render query or view the `.render *` batch shortcuts is
@@ -684,9 +779,23 @@ internal struct Shell: ~Escapable {
   private borrowing func seeds(_ name: String, _ routines: Routines,
                                search: Array<String>, batch: Bool = true) throws
       -> Array<Array<Value>> {
+    let qualifiedNamespace: String?
+    let lookupName: String
+    if name != "*", let dot = name.lastIndex(of: ".") {
+      qualifiedNamespace = String(name[..<dot])
+      lookupName = String(name[name.index(after: dot)...])
+    } else {
+      qualifiedNamespace = nil
+      lookupName = name
+    }
     let selection = try statement(named: "interfaces")
-    let rows = try session.run(selection, routines,
-                               bindings: ["name": .text(name)])
+    let scanned = try session.run(selection, routines,
+                                  bindings: ["name": .text(lookupName)])
+    let rows = if let qualifiedNamespace {
+      scanned.filter { $0[1].text == qualifiedNamespace }
+    } else {
+      scanned
+    }
     // For `*`, decode every interface's `iid` in one batch over the `interfaces`
     // view rather than a `guid` query per interface. The view is the same
     // three-arm `GuidAttribute` union in the same arm order and yields one row
@@ -884,9 +993,15 @@ internal struct Shell: ~Escapable {
   /// INNER-join membership.
   private borrowing func guid(of id: Value, _ routines: Routines,
                               search: Array<String>) throws -> String? {
+    if !Self.shadowed("guid", "sql", kind: "Render", search: search),
+       !session.authoredFunctions.contains("guid"),
+       session.authored.isDisjoint(with: ["typedef", "customattribute", "memberref", "typeref", "methoddef"]) {
+      return session.storage.guidAttribute(typeDef: id.integer)
+    }
     let query = try statement(named: "guid")
     let rows = try session.run(query, routines, bindings: ["parent": id])
-    return rows.first.map { $0[0].text }
+    guard let first = rows.first?[0], case let .text(iid) = first else { return nil }
+    return iid
   }
 
   /// Emits the interface `found` and, first, the transitive closure of its plain
@@ -905,21 +1020,75 @@ internal struct Shell: ~Escapable {
                               through mustache: MustacheTemplate,
                               routines: Routines, in dialect: Dialect,
                               language: Language,
-                              search: Array<String>) throws {
+                              search: Array<String>, classic: ClassicProjection?) throws {
     guard visited.insert(found[0].integer).inserted else { return }
+    guard found[0].integer != classic?.root else { return }
     let query = try statement(named: "requires")
-    let bases = try session.run(query, routines,
-                                bindings: ["parent": found[0]])
+    let rawBases = try session.run(query, routines,
+                                   bindings: ["parent": found[0]])
+    let requiresShadowed = Self.shadowed("requires", "sql", kind: "Render", search: search)
+    let interfacesOverridden =
+        Self.shadowed("interfaces", "sql", kind: "Queries", search: search)
+        || session.authored.contains("interfaces")
+    var bases = Array<Array<Value>>()
+    bases.reserveCapacity(rawBases.count)
+    for row in rawBases {
+      if requiresShadowed, row.count >= 4 {
+        bases.append(row)
+      } else if interfacesOverridden {
+        let view = try Shell.statement("SELECT iid FROM interfaces WHERE Id = :id")
+        if let iid = try session.run(view, routines, bindings: ["id": row[0]]).first?[0],
+           case .text = iid {
+          bases.append([row[0], row[1], row[2], iid])
+        }
+      } else if row.count < 4 || row[3] == .integer(32),
+                let iid = try guid(of: row[0], routines, search: search) {
+        bases.append([row[0], row[1], row[2], .text(iid)])
+      }
+    }
     let ordered = bases.sorted {
-      ($0[1].text, $0[2].text) < ($1[1].text, $1[2].text)
+      ($0[1].text, $0[2].text, $0[0].integer) < ($1[1].text, $1[2].text, $1[0].integer)
     }
     for base in ordered {
       try walk(base, visited: &visited, into: &sources, through: mustache,
                routines: routines, in: dialect, language: language,
-               search: search)
+               search: search, classic: classic)
+    }
+    if let classic, found[1].text.hasPrefix("Windows.Win32."),
+       session.storage.opened("MethodDef") != nil,
+       try declarations(of: found[0], routines, search: search).isEmpty {
+      let methodRows = try session.run(statement(named: "methods"), routines,
+                                       bindings: ["parent": found[0]])
+      var referencedIdentities = Set<Identity>()
+      for method in methodRows {
+        referencedIdentities.formUnion(
+            session.storage.classicInterfaces(inMethod: method[0].integer,
+                                              known: classic.interfaces))
+      }
+      var signatureDeps = Array<Array<Value>>()
+      for identity in referencedIdentities {
+        for candidate in classic.definitionsByIdentity[identity] ?? [] {
+          let candidateId = candidate[0].integer
+          if candidateId == classic.root || visited.contains(candidateId) {
+            continue
+          }
+          if let iid = try guid(of: candidate[0], routines, search: search) {
+            signatureDeps.append([candidate[0], candidate[1], candidate[2], .text(iid)])
+          }
+        }
+      }
+      signatureDeps.sort {
+        ($0[1].text, $0[2].text, $0[0].integer) < ($1[1].text, $1[2].text, $1[0].integer)
+      }
+      for dependency in signatureDeps {
+        try walk(dependency, visited: &visited, into: &sources, through: mustache,
+                 routines: routines, in: dialect, language: language,
+                 search: search, classic: classic)
+      }
     }
     sources.append(try emit(found, through: mustache, routines: routines,
-                            in: dialect, language: language, search: search))
+                            in: dialect, language: language, search: search,
+                            classic: classic))
   }
 
   /// Renders the single interface `found` — its `Id`, namespace, name, and
@@ -935,6 +1104,7 @@ internal struct Shell: ~Escapable {
                               routines: Routines, in dialect: Dialect,
                               language: Language,
                               search: Array<String>,
+                              classic: ClassicProjection? = nil,
                               inherits: Dictionary<Int, String>? = nil,
                               roster: Buckets? = nil,
                               signatures: Buckets? = nil,
@@ -948,6 +1118,7 @@ internal struct Shell: ~Escapable {
     // method/parameter/return decode so a `VAR` spells its declared name
     // (`Element`) rather than a positional placeholder (`T0`).
     let names = try declarations(of: id, routines, search: search)
+    let classic = found[1].text.hasPrefix("Windows.Win32.") && names.isEmpty ? classic : nil
     // The names supplied to decode when the interface is generic; `nil`
     // otherwise, so a non-generic interface decodes exactly as before.
     let generics: Array<String>? = names.isEmpty ? nil : names
@@ -956,7 +1127,8 @@ internal struct Shell: ~Escapable {
     // only its own surface here; forwarding a base's inherited methods onto
     // the wrapper is a follow-up.
     let methods = try self.methods(of: id, routines, search: search,
-                                   generics: generics, in: dialect,
+                                   generics: generics, classic: classic,
+                                   in: classic == nil ? dialect : dialect.classicCOM,
                                    language: language, roster: roster,
                                    signatures: signatures, sanitized: sanitized)
     // The interface's named base, via the `bases` view bound by its `Id`. The
@@ -978,10 +1150,15 @@ internal struct Shell: ~Escapable {
       try session.run(statement(named: "bases"), routines,
                       bindings: ["parent": id]).first?[0].text
     }
-    let base: String? = if let inherited {
+    let base: String? = if classic?.runtimeRootBases.contains(id.integer) == true
+        && inherited == "IUnknown" {
+      "COM.IUnknown"
+    } else if let inherited {
       language.escape(inherited)
     } else if language.root.isEmpty || found[2].text == language.root {
       nil
+    } else if classic?.root != nil && language.root == "IUnknown" {
+      "COM.IUnknown"
     } else {
       language.root
     }
@@ -1041,7 +1218,8 @@ internal struct Shell: ~Escapable {
   /// nothing.
   private borrowing func methods(of id: Value, _ routines: Routines,
                                  search: Array<String>,
-                                 generics: Array<String>?, in dialect: Dialect,
+                                 generics: Array<String>?, classic: ClassicProjection?,
+                                 in dialect: Dialect,
                                  language: Language,
                                  roster: Buckets? = nil,
                                  signatures: Buckets? = nil,
@@ -1079,8 +1257,14 @@ internal struct Shell: ~Escapable {
       }
       let kept = params.filter { $0[2] != .integer(0) }
       let types = kept.map {
-        session.storage.decode(parameter: $0[0].integer, generics: generics,
-                               for: dialect) ?? ""
+        let paramId = $0[0].integer
+        let isConst = classic.map {
+          $0.constants?.contains(paramId) ?? session.storage.hasConstAttribute(parameter: paramId)
+        } ?? false
+        return session.storage.decode(parameter: paramId, generics: generics,
+                                      classicInterfaces: classic?.interfaces,
+                                      constant: isConst,
+                                      for: dialect) ?? ""
       }
       let parameters = Shell.parameters(kept.map { escaped($0[1].text) },
                                         types: types)
@@ -1089,7 +1273,9 @@ internal struct Shell: ~Escapable {
         "params": parameters,
       ]
       let returned = session.storage.decode(return: method[0].integer,
-                                            generics: generics, in: dialect)
+                                            generics: generics,
+                                            classicInterfaces: classic?.interfaces,
+                                            in: dialect)
       if let returned, let clause = language.returned(returned) {
         entry["returns"] = clause
       }

@@ -145,6 +145,225 @@ struct RenderClosureTests {
     }
   }
 
+  @Test(arguments: ["sdkRoot", "wrongIID", "wrongNamespace"])
+  func `the bundled COM render reuses only the SDK IUnknown`(_ root: String) throws {
+    var bytes = Self.bytes
+    var strings = Self.strings
+    func append(_ name: String) -> UInt8 {
+      let index = UInt8(strings.count)
+      strings.append(contentsOf: name.utf8)
+      strings.append(0)
+      return index
+    }
+    bytes[10] = append("IUnknown")
+    bytes[12] = append(root == "wrongNamespace" ? "Other.Com" : "Windows.Win32.System.Com")
+    bytes[26] = append("Windows.Win32.Test")
+    bytes[48] = UInt8(Self.blob.count)
+    var blob = Self.blob + [
+      0x14, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, root == "wrongIID" ? 0x47 : 0x46, 0x00, 0x00,
+    ]
+    let signature = UInt8(blob.count)
+    blob += [0x0b, 0x20, 0x03, 0x08, 0x0f, 0x11, 0x0d, 0x0f, 0x09, 0x0f, 0x12, 0x08]
+    let method = append("Probe")
+    let desktop = append("desktop")
+    let count = append("count")
+    let output = append("output")
+    let constant = append("ConstAttribute")
+    let guid = append("Guid")
+    let system = append("System")
+    // The method's parameters are a const GUID pointer, an optional count, and
+    // an out pointer to the declaring COM interface.
+    let original = bytes
+    bytes = Array(original[0 ..< 6])
+    bytes += [0, 0, constant, 0, 1, 0, 0, 0, guid, 0, system, 0]
+    bytes += original[6 ..< 34]
+    bytes += [0, 0, 0, 0, 0, 0, 0, 0, method, 0, signature, 0, 1, 0]
+    bytes += [1, 0, 1, 0, desktop, 0, 18, 0, 2, 0, count, 0, 2, 0, 3, 0, output, 0]
+    bytes += original[34 ..< 44]
+    bytes += [17, 0, 0, 0, 0, 0]
+    bytes += original[44 ..< 56]
+    bytes += [36, 0, 19, 0, 0, 0]
+    let relations: Array<WinMD.Table> = [
+      WinMD.Table(Metadata.Tables.TypeRef.self, rows: 3, range: 0 ..< 18,
+                  wide: 0, stride: 6),
+      WinMD.Table(Metadata.Tables.TypeDef.self, rows: 2, range: 18 ..< 46,
+                  wide: 0, stride: 14),
+      WinMD.Table(Metadata.Tables.MethodDef.self, rows: 1, range: 46 ..< 60,
+                  wide: 0, stride: 14),
+      WinMD.Table(Metadata.Tables.Param.self, rows: 3, range: 60 ..< 78,
+                  wide: 0, stride: 6),
+      WinMD.Table(Metadata.Tables.InterfaceImpl.self, rows: 1, range: 78 ..< 82,
+                  wide: 0, stride: 4),
+      WinMD.Table(Metadata.Tables.MemberRef.self, rows: 2, range: 82 ..< 94,
+                  wide: 0, stride: 6),
+      WinMD.Table(Metadata.Tables.CustomAttribute.self, rows: 3, range: 94 ..< 112,
+                  wide: 0, stride: 6),
+    ]
+    let storage = Storage(bytes: bytes.span.bytes, relations: relations.span,
+                          strings: strings.span.bytes, blob: blob.span.bytes,
+                          guid: Self.empty.span.bytes, valid: Self.valid, sorted: 0)
+    let shell = Shell(storage)
+    let named = try shell.render("IDerived", template: "com")
+    let closed = try shell.render(closure: "IDerived", template: "com")
+    let all = try shell.render("*", template: "com")
+    for result in [named, closed, all] {
+      #expect(result.components(separatedBy: "public import COM").count == 2)
+      #expect(result.components(separatedBy: "public import WinSDK").count == 2)
+      let base = root == "sdkRoot" ? "COM.IUnknown" : "IUnknown"
+      #expect(result.contains("public protocol IDerived: \(base) {"))
+      #expect(result.contains("func Probe(_ desktop: UnsafePointer<WinSDK.GUID>, _ count: UnsafeMutablePointer<CUnsignedInt>?, _ output: UnsafeMutablePointer<(any IDerived)?>) -> CInt"))
+    }
+    if root == "sdkRoot" {
+      #expect(named == closed)
+      #expect(named == all)
+      #expect(!all.contains("public protocol IUnknown"))
+      let qualified = try shell.render(closure: "Windows.Win32.Test.IDerived", template: "com")
+      #expect(qualified == closed)
+      #expect(throws: Shell.RenderError.self) {
+        _ = try shell.render(closure: "Other.Namespace.IDerived", template: "com")
+      }
+    } else {
+      #expect(closed.contains("public protocol IUnknown"))
+      #expect(all.contains("public protocol IUnknown"))
+    }
+  }
+
+  @Test func `--closure walks classic COM signature interfaces, terminates cycles, and deduplicates multiple roots`() throws {
+    var strings: Array<UInt8> = [0x00]
+    func addString(_ text: String) -> UInt16 {
+      let offset = UInt16(strings.count)
+      strings.append(contentsOf: text.utf8)
+      strings.append(0)
+      return offset
+    }
+    func u16(_ v: UInt16) -> [UInt8] { [UInt8(v & 0xff), UInt8(v >> 8)] }
+    func u32(_ v: UInt32) -> [UInt8] {
+      [UInt8(v & 0xff), UInt8((v >> 8) & 0xff), UInt8((v >> 16) & 0xff), UInt8((v >> 24) & 0xff)]
+    }
+
+    let metaNS = addString("Windows.Win32.Foundation.Metadata")
+    let guidAttr = addString("GuidAttribute")
+    let comNS = addString("Windows.Win32.System.Com")
+    let iUnknown = addString("IUnknown")
+    let iSeqStream = addString("ISequentialStream")
+    let iStream = addString("IStream")
+    let iPersist = addString("IPersist")
+    let iPersistStream = addString("IPersistStream")
+    let cloneMethod = addString("Clone")
+    let loadMethod = addString("Load")
+    let ppstm = addString("ppstm")
+    let pstm = addString("pStm")
+
+    // Blob heap:
+    //  offset 1: IUnknown IID (00000000-0000-0000-C000-000000000046)
+    //  offset 22: generic test IID (0C733A30-2A1C-11CE-ADE5-00AA0044773D)
+    //  offset 43: Clone(IStream**) -> int32: HASTHIS(0x20), count=1, ret=I4(0x08), PTR(0x0f), CLASS(0x12), TypeDef#3=(3<<2)|0=0x0c
+    //  offset 50: Load(IStream*) -> int32: HASTHIS(0x20), count=1, ret=I4(0x08), CLASS(0x12), TypeDef#3=0x0c
+    let blob: Array<UInt8> = [
+      0x00,
+      0x14, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46, 0x00, 0x00,
+      0x14, 0x01, 0x00, 0x30, 0x3a, 0x73, 0x0c, 0x1c, 0x2a, 0xce, 0x11,
+      0xad, 0xe5, 0x00, 0xaa, 0x00, 0x44, 0x77, 0x3d, 0x00, 0x00,
+      0x06, 0x20, 0x01, 0x08, 0x0f, 0x12, 0x0c,
+      0x05, 0x20, 0x01, 0x08, 0x12, 0x0c,
+    ]
+
+    var bytes: Array<UInt8> = []
+    // TypeRef[1]: GuidAttribute
+    bytes += u16(0) + u16(guidAttr) + u16(metaNS)
+
+    // TypeDef[1..5]:
+    //  1: IUnknown (MethodList=1)
+    //  2: ISequentialStream (MethodList=1)
+    //  3: IStream (MethodList=1 -> MethodDef#1 Clone)
+    //  4: IPersist (MethodList=2)
+    //  5: IPersistStream (MethodList=2 -> MethodDef#2 Load)
+    func typeDef(_ name: UInt16, _ ns: UInt16, methodList: UInt16) -> [UInt8] {
+      u32(0x21) + u16(name) + u16(ns) + u16(0) + u16(1) + u16(methodList)
+    }
+    let typeDefsStart = bytes.count
+    bytes += typeDef(iUnknown, comNS, methodList: 1)
+    bytes += typeDef(iSeqStream, comNS, methodList: 1)
+    bytes += typeDef(iStream, comNS, methodList: 1)
+    bytes += typeDef(iPersist, comNS, methodList: 2)
+    bytes += typeDef(iPersistStream, comNS, methodList: 2)
+    let typeDefsEnd = bytes.count
+
+    // MethodDef[1..2]:
+    //  1: Clone (sig@43, ParamList=1)
+    //  2: Load (sig@50, ParamList=2)
+    let methodDefsStart = bytes.count
+    bytes += u32(0) + u16(0) + u16(0) + u16(cloneMethod) + u16(43) + u16(1)
+    bytes += u32(0) + u16(0) + u16(0) + u16(loadMethod) + u16(50) + u16(2)
+    let methodDefsEnd = bytes.count
+
+    // Param[1..2]:
+    //  1: Flags=pdOut(2), Sequence=1, Name=ppstm
+    //  2: Flags=pdIn(1), Sequence=1, Name=pStm
+    let paramsStart = bytes.count
+    bytes += u16(2) + u16(1) + u16(ppstm)
+    bytes += u16(1) + u16(1) + u16(pstm)
+    let paramsEnd = bytes.count
+
+    // InterfaceImpl[1..4]:
+    //  ISequentialStream(2) : IUnknown(TypeDef#1 -> 4)
+    //  IStream(3) : ISequentialStream(TypeDef#2 -> 8)
+    //  IPersist(4) : IUnknown(TypeDef#1 -> 4)
+    //  IPersistStream(5) : IPersist(TypeDef#4 -> 16)
+    let implsStart = bytes.count
+    bytes += u16(2) + u16(4)
+    bytes += u16(3) + u16(8)
+    bytes += u16(4) + u16(4)
+    bytes += u16(5) + u16(16)
+    let implsEnd = bytes.count
+
+    // MemberRef[1]: GuidAttribute.ctor -> TypeRef#1 ((1<<3)|1 = 9)
+    let memberRefsStart = bytes.count
+    bytes += u16(9) + u16(0) + u16(0)
+    let memberRefsEnd = bytes.count
+
+    // CustomAttribute[1..5]: GuidAttribute on TypeDef#1..5 (HasCustomAttribute tag=3)
+    let attrsStart = bytes.count
+    bytes += u16((1 << 5) | 3) + u16(11) + u16(1)
+    for row: UInt16 in 2...5 {
+      bytes += u16((row << 5) | 3) + u16(11) + u16(22)
+    }
+    let attrsEnd = bytes.count
+
+    let relations: Array<WinMD.Table> = [
+      WinMD.Table(Metadata.Tables.TypeRef.self, rows: 1, range: 0 ..< typeDefsStart, wide: 0, stride: 6),
+      WinMD.Table(Metadata.Tables.TypeDef.self, rows: 5, range: typeDefsStart ..< typeDefsEnd, wide: 0, stride: 14),
+      WinMD.Table(Metadata.Tables.MethodDef.self, rows: 2, range: methodDefsStart ..< methodDefsEnd, wide: 0, stride: 14),
+      WinMD.Table(Metadata.Tables.Param.self, rows: 2, range: paramsStart ..< paramsEnd, wide: 0, stride: 6),
+      WinMD.Table(Metadata.Tables.InterfaceImpl.self, rows: 4, range: implsStart ..< implsEnd, wide: 0, stride: 4),
+      WinMD.Table(Metadata.Tables.MemberRef.self, rows: 1, range: memberRefsStart ..< memberRefsEnd, wide: 0, stride: 6),
+      WinMD.Table(Metadata.Tables.CustomAttribute.self, rows: 5, range: attrsStart ..< attrsEnd, wide: 0, stride: 6),
+    ]
+    let storage = Storage(bytes: bytes.span.bytes, relations: relations.span,
+                          strings: strings.span.bytes, blob: blob.span.bytes,
+                          guid: Self.empty.span.bytes, valid: Self.valid, sorted: 1 << 12)
+    let shell = Shell(storage)
+    let closed = try shell.render(closure: "Windows.Win32.System.Com.IPersistStream", template: "com")
+    #expect(!closed.contains("public protocol IUnknown"))
+    let seqRange = try #require(closed.range(of: "public protocol ISequentialStream: COM.IUnknown"))
+    let streamRange = try #require(closed.range(of: "public protocol IStream: ISequentialStream"))
+    let persistRange = try #require(closed.range(of: "public protocol IPersist: COM.IUnknown"))
+    let persistStreamRange = try #require(closed.range(of: "public protocol IPersistStream: IPersist"))
+    #expect(seqRange.lowerBound < streamRange.lowerBound)
+    #expect(streamRange.lowerBound < persistStreamRange.lowerBound)
+    #expect(persistRange.lowerBound < persistStreamRange.lowerBound)
+    #expect(closed.contains("func Load(_ pStm: any IStream) -> CInt"))
+    #expect(closed.contains("func Clone(_ ppstm: UnsafeMutablePointer<(any IStream)?>) -> CInt"))
+
+    let multi = try shell.render(
+        closure: ["Windows.Win32.System.Com.IStream", "Windows.Win32.System.Com.IPersistStream"],
+        template: "com")
+    #expect(multi.components(separatedBy: "public protocol IStream:").count == 2)
+    #expect(multi.components(separatedBy: "public protocol ISequentialStream:").count == 2)
+  }
+
   @Test func `--closure resolves a direct TypeDef base with NestedClass omitted`() throws {
     // A `.winmd` with no nested types omits `NestedClass` from the tables
     // stream, so this fixture declares no such table — yet the `requires`

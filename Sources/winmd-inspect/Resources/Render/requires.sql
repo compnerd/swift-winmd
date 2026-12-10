@@ -29,10 +29,36 @@
 -- The row shape matches the `interfaces` selection so the walk emits each
 -- through the same per-interface body. A generic (`TypeSpec`) base is omitted,
 -- the deferral the plain `bases` projection makes.
-WITH RECURSIVE resolved(ref, def) AS (
-  SELECT r.Id, d.Id
+WITH RECURSIVE chain(leaf, ref, depth) AS (
+  SELECT
+    i.Interface_TypeRef,
+    i.Interface_TypeRef,
+    0
   FROM
-    TypeRef r
+    InterfaceImpl i
+  WHERE
+    i.Class = :parent
+    AND i.Interface_TypeRef IS NOT NULL
+  UNION
+  SELECT
+    c.leaf,
+    p.Id,
+    c.depth + 1
+  FROM
+    chain c
+    JOIN TypeRef r ON r.Id = c.ref
+    JOIN TypeRef p ON p.Id = r.ResolutionScope_TypeRef
+  WHERE
+    c.depth < 32
+),
+resolved(leaf, depth, def) AS (
+  SELECT
+    c.leaf,
+    c.depth,
+    d.Id
+  FROM
+    chain c
+    JOIN TypeRef r ON r.Id = c.ref
     JOIN TypeDef d
       ON d.TypeNamespace = r.TypeNamespace
       AND d.TypeName = r.TypeName
@@ -43,32 +69,37 @@ WITH RECURSIVE resolved(ref, def) AS (
       SELECT 1 FROM NestedClass nc WHERE nc.NestedClass = d.Id
     )
   UNION
-  SELECT r.Id, d.Id
+  SELECT
+    child.leaf,
+    child.depth,
+    d.Id
   FROM
-    resolved e
-    JOIN TypeRef r ON r.ResolutionScope_TypeRef = e.ref
-    JOIN NestedClass nc ON nc.EnclosingClass = e.def
+    resolved parent
+    JOIN chain child
+      ON child.leaf = parent.leaf
+      AND child.depth = parent.depth - 1
+    JOIN TypeRef r ON r.Id = child.ref
+    JOIN NestedClass nc ON nc.EnclosingClass = parent.def
     JOIN TypeDef d ON d.Id = nc.NestedClass AND d.TypeName = r.TypeName
 )
 SELECT
-  n.Id,
-  n.TypeNamespace,
-  n.TypeName,
-  n.iid
+  d.Id,
+  d.TypeNamespace,
+  d.TypeName,
+  BITAND(d.Flags, 32)
 FROM
-  InterfaceImpl i
-  JOIN resolved rv ON rv.ref = i.Interface_TypeRef
-  JOIN interfaces n ON n.Id = rv.def
+  resolved rv
+  JOIN TypeDef d ON d.Id = rv.def
 WHERE
-  i.Class = :parent
+  rv.depth = 0
 UNION
 SELECT
-  n.Id,
-  n.TypeNamespace,
-  n.TypeName,
-  n.iid
+  d.Id,
+  d.TypeNamespace,
+  d.TypeName,
+  BITAND(d.Flags, 32)
 FROM
   InterfaceImpl i
-  JOIN interfaces n ON n.Id = i.Interface_TypeDef
+  JOIN TypeDef d ON d.Id = i.Interface_TypeDef
 WHERE
   i.Class = :parent

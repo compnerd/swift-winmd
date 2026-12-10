@@ -131,7 +131,7 @@ winmd> .schema SELECT * FROM TypeDef
 winmd> .bind ns 'Windows.Win32.Foundation'
                                   -- bind a :ns parameter for later queries
 winmd> SELECT TypeName FROM TypeDef WHERE TypeNamespace = :ns;
-winmd> .render IUnknown com       -- render a COM interface through a template
+winmd> .render IStream com --closure
 winmd> .render * com              -- render every interface
 winmd> .template t '{{! language: swift }}…'
                                   -- define an inline Mustache template
@@ -143,6 +143,10 @@ winmd> .quit
 A `-I <directory>` option prepends a search directory for the query, view, and
 template resource files, so a caller can override the bundled ones without
 rebuilding.
+
+For classic Win32 COM interfaces, the bundled Swift renderer imports the COM
+runtime and WinSDK. It uses `COM.IUnknown` for the SDK root and preserves the
+metadata's const and optional pointer parameters.
 
 ## Build Requirements
 

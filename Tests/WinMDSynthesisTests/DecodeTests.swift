@@ -91,6 +91,58 @@ struct DecodeTests {
                 == "UnsafeMutablePointer<Unicode.UTF16.CodeUnit>")
   }
 
+  @Test func `classic COM parameter facts preserve pointer ABI`() {
+    let guid = TypeDefOrRef(rawValue: 4)
+    let stream = TypeDefOrRef(rawValue: 9)
+    let identity = Identity(namespace: "Windows.Win32.System.Com", name: "IStream")
+    let types = [guid.rawValue: Identity(namespace: "System", name: "Guid"),
+                 stream.rawValue: identity]
+    let resolver = Resolver(types, local: [stream.rawValue])
+    let dialect = dialect.classicCOM
+    func decode(_ type: SignatureType, _ flags: CorParamAttr = [],
+                constant: Bool = false, using resolver: Resolver) -> String {
+      type.classicCOM(parameter: flags, constant: constant, with: resolver,
+                      interfaces: [identity], dialect: dialect)
+    }
+
+    let desktop = SignatureType.pointer(.named(kind: .value, guid))
+    #expect(decode(desktop, [.pdOut], using: resolver) == "UnsafeMutablePointer<WinSDK.GUID>")
+    #expect(decode(desktop, [.pdIn], constant: true, using: resolver) == "UnsafePointer<WinSDK.GUID>")
+    #expect(decode(.pointer(.primitive(.void)), [.pdIn], constant: true,
+                   using: resolver) == "UnsafeRawPointer")
+    #expect(decode(.pointer(.primitive(.uint4)), [.pdOut, .pdOptional],
+                   using: resolver) == "UnsafeMutablePointer<CUnsignedInt>?")
+    #expect(decode(.named(kind: .class, stream), [.pdIn], using: resolver) == "any IStream")
+    #expect(decode(.pointer(.named(kind: .class, stream)), [.pdOut],
+                   using: resolver) == "UnsafeMutablePointer<(any IStream)?>")
+    #expect(decode(.pointer(.named(kind: .class, stream)), [.pdIn, .pdOut],
+                   using: resolver) == "UnsafeMutablePointer<(any IStream)?>")
+    #expect(decode(.pointer(.named(kind: .class, stream)), [.pdIn, .pdOut, .pdOptional],
+                   using: resolver) == "UnsafeMutablePointer<(any IStream)?>?")
+    #expect(decode(.pointer(.named(kind: .class, stream)), [.pdOut],
+                   using: Resolver(types)) == "UnsafeMutablePointer<IStream>")
+
+    let callConvOpt = TypeDefOrRef(rawValue: 12)
+    let modTypes = types.merging([
+      callConvOpt.rawValue: Identity(namespace: "System.Runtime.CompilerServices", name: "CallConvStdcall")
+    ]) { _, rhs in rhs }
+    let modResolver = Resolver(modTypes, local: [stream.rawValue])
+    let modifiedGuidPtr = SignatureType.pointer(
+        .modified(.named(kind: .value, guid),
+                  modifiers: [Modifier(required: false, type: callConvOpt)]))
+    #expect(decode(modifiedGuidPtr, [.pdIn], constant: true, using: modResolver)
+                == "UnsafePointer<WinSDK.GUID>")
+    #expect(decode(modifiedGuidPtr, [.pdOut], constant: false, using: modResolver)
+                == "UnsafeMutablePointer<WinSDK.GUID>")
+
+    var collected = Set<Identity>()
+    SignatureType.pointer(.named(kind: .class, stream))
+        .collectClassicInterfaces(with: modResolver, known: [identity], into: &collected)
+    modifiedGuidPtr
+        .collectClassicInterfaces(with: modResolver, known: [identity], into: &collected)
+    #expect(collected == [identity])
+  }
+
   @Test func `a generic variable decodes to a T/M-prefixed placeholder`() {
     #expect(SignatureType.variable(scope: .type, 0)
                 .decode(with: resolver, dialect: dialect) == "T0")

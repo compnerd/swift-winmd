@@ -158,6 +158,7 @@ package struct Session: SQLEngine.Catalog, ~Escapable {
   /// it to fall back to the per-node emit when a batch-shortcut view is
   /// overridden.
   package private(set) var authored: Set<String> = []
+  package private(set) var authoredFunctions: Set<String> = []
 
   /// The routines the session resolves a call against — the WinMD-domain UDFs
   /// and the standard prelude (`Session.routines`), plus every scalar function a
@@ -203,6 +204,7 @@ package struct Session: SQLEngine.Catalog, ~Escapable {
   package mutating func register(_ name: String, _ function: Function)
       throws(SQLError) {
     functions = try functions.registering(name, function)
+    authoredFunctions.insert(name.lowercased())
   }
 
   @_lifetime(borrow self)
@@ -1057,14 +1059,20 @@ extension WinMD.Storage {
   /// undecodable signature, or an unresolvable one.
   package borrowing func decode(return method: Int,
                                  generics: Array<String>? = nil,
+                                 classicInterfaces: Set<Identity>? = nil,
                                  in dialect: Dialect) -> String? {
     guard let table = opened("MethodDef") else { return nil }
     let cursor = WinMD.Cursor(copy self, table)
     guard let tuple = cursor[method - 1],
         let row = Row<Metadata.Tables.MethodDef>(tuple),
         let signature = try? row.prototype,
-        let resolver = try? Resolver(of: signature, with: self) else {
+        let resolver = try? Resolver(of: signature, with: self,
+                                    trackLocalReferences: classicInterfaces != nil) else {
       return nil
+    }
+    if let classicInterfaces {
+      return signature.returns.classicCOM(with: resolver, interfaces: classicInterfaces,
+                                          dialect: dialect)
     }
     return signature.returns.decode(generics: generics, with: resolver,
                                     dialect: dialect)
@@ -1086,6 +1094,8 @@ extension WinMD.Storage {
   /// it, so threading it is always safe.
   package borrowing func decode(parameter: Int,
                                  generics: Array<String>? = nil,
+                                 classicInterfaces: Set<Identity>? = nil,
+                                 constant: Bool = false,
                                  for dialect: Dialect) -> String? {
     guard let table = opened("Param") else { return nil }
     let params = WinMD.Cursor(copy self, table)
@@ -1106,12 +1116,114 @@ extension WinMD.Storage {
     guard position >= 1, position <= signature.parameters.count else {
       return nil
     }
-    guard let resolver = try? Resolver(of: signature, with: self) else {
+    guard let resolver = try? Resolver(of: signature, with: self,
+                                      trackLocalReferences: classicInterfaces != nil) else {
       return nil
     }
+    let type = signature.parameters[position - 1]
+    if let classicInterfaces, let row = Row<Metadata.Tables.Param>(param) {
+      return type.classicCOM(parameter: row.Flags, constant: constant, with: resolver,
+                             interfaces: classicInterfaces, dialect: dialect)
+    }
     let name = param.ordinal(for: "Name").flatMap { try? param.string($0) }
-    return signature.parameters[position - 1]
-        .decode(parameter: name, generics: generics, with: resolver,
-                dialect: dialect)
+    return type.decode(parameter: name, generics: generics, with: resolver,
+                       dialect: dialect)
+  }
+
+  package borrowing func classicInterfaces(inMethod method: Int,
+                                           known: Set<Identity>) -> Set<Identity> {
+    guard let table = opened("MethodDef") else { return [] }
+    let cursor = WinMD.Cursor(copy self, table)
+    guard let tuple = cursor[method - 1],
+          let row = Row<Metadata.Tables.MethodDef>(tuple),
+          let signature = try? row.prototype,
+          let resolver = try? Resolver(of: signature, with: self,
+                                       trackLocalReferences: true) else {
+      return []
+    }
+    var referenced = Set<Identity>()
+    signature.returns.collectClassicInterfaces(with: resolver, known: known,
+                                               into: &referenced)
+    for parameter in signature.parameters {
+      parameter.collectClassicInterfaces(with: resolver, known: known,
+                                         into: &referenced)
+    }
+    return referenced
+  }
+
+  package borrowing func hasConstAttribute(parameter: Int) -> Bool {
+    firstCustomAttribute(parentRow: parameter, parentTag: 4,
+                         namespace: "Windows.Win32.Foundation.Metadata",
+                         name: "ConstAttribute") { _ in true } ?? false
+  }
+
+  package borrowing func guidAttribute(typeDef: Int) -> String? {
+    firstCustomAttribute(parentRow: typeDef, parentTag: 3,
+                         namespace: "Windows.Win32.Foundation.Metadata",
+                         name: "GuidAttribute") { attribute in
+      guard let bytes = try? attribute.bytes(of: 2),
+            let uuid = try? WinMD.iid(decoding: bytes) else { return nil }
+      return "\(uuid)"
+    }
+  }
+
+  private borrowing func firstCustomAttribute<T>(
+      parentRow: Int, parentTag: Int,
+      namespace: String, name: String,
+      transform: (borrowing WinMD.Tuple) -> T?
+  ) -> T? {
+    guard parentRow > 0, let table = opened("CustomAttribute") else { return nil }
+    let count = Int(table.rows)
+    if count == 0 { return nil }
+    let encoded = (parentRow << HasCustomAttribute.bits) | parentTag
+    let isSorted = sorted & (1 << Metadata.Tables.CustomAttribute.number) != 0
+    let lower = isSorted ? bound(table, 0, encoded, count, strict: false) : 0
+    let upper = isSorted ? bound(table, 0, encoded, count, strict: true) : count
+    if lower >= upper { return nil }
+
+    let cursor = WinMD.Cursor(copy self, table)
+    let memberRefs = opened("MemberRef")
+    let methodDefs = opened("MethodDef")
+    let typeRefs = opened("TypeRef")
+    let typeDefs = opened("TypeDef")
+    let methodLink = methodDefs.flatMap { WinMDRelation.Link(self, $0) }
+
+    for index in lower ..< upper {
+      guard let attribute = cursor[index], attribute[0] == encoded else { continue }
+      let constructor = CustomAttributeType(rawValue: attribute[1])
+      guard constructor.row > 0 else { continue }
+      var matches = false
+      switch constructor.tag {
+      case 3:
+        if let memberRefs,
+           let member = WinMD.Cursor(copy self, memberRefs)[constructor.row - 1] {
+          let parent = MemberRefParent(rawValue: member[0])
+          if parent.tag == 1, parent.row > 0, let typeRefs,
+             let tuple = WinMD.Cursor(copy self, typeRefs)[parent.row - 1],
+             let row = Row<Metadata.Tables.TypeRef>(tuple) {
+            matches = row.TypeNamespace == namespace && row.TypeName == name
+          } else if parent.tag == 0, parent.row > 0, let typeDefs,
+                    let tuple = WinMD.Cursor(copy self, typeDefs)[parent.row - 1],
+                    let row = Row<Metadata.Tables.TypeDef>(tuple) {
+            matches = row.TypeNamespace == namespace && row.TypeName == name
+          }
+        }
+      case 2:
+        if let methodLink {
+          let ownerRow = owner(of: constructor.row - 1, methodLink)
+          if ownerRow > 0,
+             let tuple = WinMD.Cursor(copy self, methodLink.parent)[ownerRow - 1],
+             let row = Row<Metadata.Tables.TypeDef>(tuple) {
+            matches = row.TypeNamespace == namespace && row.TypeName == name
+          }
+        }
+      default:
+        break
+      }
+      if matches, let value = transform(attribute) {
+        return value
+      }
+    }
+    return nil
   }
 }
